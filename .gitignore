@@ -44,3 +44,8 @@ fbpost/data/personal-posting-state.json
 # Local/generated batch data
 # ==============================
 fbpost/data/daily-batch.json
+
+# LCN video publisher local state / temporary downloads
+/data/posting-tracker.json
+/data/posting-tracker.json.lock
+/data/tmp/

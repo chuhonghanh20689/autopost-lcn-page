@@ -3,7 +3,13 @@
   "version": "1.0.0",
   "description": "",
   "main": "index.js",
-  "scripts": {},
+  "scripts": {
+    "fb:login": "tsx fbpost/login.ts",
+    "videos:scan": "tsx video-publisher/scan.ts",
+    "videos:status": "tsx video-publisher/status.ts",
+    "videos:dry-run": "tsx video-publisher/run.ts dry-run",
+    "videos:publish": "tsx video-publisher/run.ts publish"
+  },
   "keywords": [],
   "author": "",
   "license": "ISC",
