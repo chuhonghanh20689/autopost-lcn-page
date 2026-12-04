@@ -7,6 +7,16 @@ function uniqueHashtags(raw: string): string[] {
   return [...new Set(matches)];
 }
 
+function removeUrls(value: string): string {
+  return value
+    .replace(/https?:\/\/[^\s<>]+/gi, '')
+    .replace(/www\.[^\s<>]+/gi, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 export function buildYoutubeTitle(metadata: VideoMetadata): string {
   const title = clean(metadata.title).replace(/[<>]/g, '').slice(0, config.maxYoutubeTitleChars).trim();
   if (!title) throw new Error('YouTube title trống sau khi chuẩn hóa.');
@@ -31,7 +41,7 @@ function truncateUtf8(value: string, maxBytes: number): string {
 
 export function buildYoutubeDescription(metadata: VideoMetadata): string {
   const url = clean(metadata.url).replace(/[<>]/g, '');
-  const description = clean(metadata.description).replace(/[<>]/g, '');
+  const description = removeUrls(clean(metadata.description).replace(/[<>]/g, ''));
   const cta = clean(metadata.cta).replace(/[<>]/g, '');
   const hashtags = uniqueHashtags(metadata.hashtag).join(' ');
   const limit = config.maxYoutubeDescriptionBytes;
@@ -61,7 +71,8 @@ export function buildYoutubeDescription(metadata: VideoMetadata): string {
 }
 
 export function buildFacebookCaption(metadata: VideoMetadata): string {
-  const parts = [clean(metadata.url), clean(metadata.description), clean(metadata.cta), uniqueHashtags(metadata.hashtag).join(' ')].filter(Boolean);
+  const description = removeUrls(clean(metadata.description));
+  const parts = [clean(metadata.url), description, clean(metadata.cta), uniqueHashtags(metadata.hashtag).join(' ')].filter(Boolean);
   const result = parts.join('\n\n');
   if (result.length > config.maxFacebookCaptionChars) {
     throw new Error(`Facebook caption dài ${result.length} ký tự, vượt ngưỡng cấu hình ${config.maxFacebookCaptionChars}. Hãy rút gọn metadata hoặc điều chỉnh FB_MAX_CAPTION_CHARS.`);
