@@ -8,8 +8,6 @@ import { uploadToYoutube } from './youtube';
 import type { PlatformRecord, TrackerEntry } from './types';
 
 const lockFile = `${config.trackerFile}.lock`;
-const vietnamDate = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(new Date());
-const forceNext = process.env.VIDEO_PUBLISH_FORCE === 'true';
 
 function acquireLock(): void {
   try { fsSyncWriteLock(); }
@@ -51,14 +49,6 @@ async function main(): Promise<void> {
       }
     }
     saveTracker(tracker);
-
-    if (tracker.lastCompletedDate === vietnamDate() && !forceNext) {
-      console.log('⏸️ Hôm nay đã đăng xong một video. Không đăng thêm video thứ hai trong cùng ngày.');
-      return;
-    }
-    if (forceNext) {
-      console.log('⚠️ TEST MODE: bỏ qua giới hạn 1 video/ngày để thử video PENDING tiếp theo.');
-    }
 
     const next = getNextEntry(tracker);
     if (!next) { console.log('✅ Không còn video nào cần đăng.'); return; }
@@ -109,9 +99,8 @@ async function main(): Promise<void> {
           throw error;
         }
       }
-      tracker.lastCompletedDate = vietnamDate();
       saveTracker(tracker);
-      console.log('🎉 Video đã hoàn tất trên cả Facebook và YouTube. Hôm nay sẽ không đăng thêm video khác.');
+      console.log('🎉 Video đã hoàn tất trên cả Facebook và YouTube.');
     } finally {
       await fs.unlink(videoPath).catch(() => {});
     }
