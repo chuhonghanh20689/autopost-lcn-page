@@ -58,8 +58,13 @@ async function main(): Promise<void> {
     console.log(`🎬 Video được chọn: ${next.fileName}`);
     console.log(`🕒 Tạo lúc: ${next.createdTime}`);
     console.log(`📌 Facebook: ${next.facebook.status} | YouTube: ${next.youtube.status}`);
-    if (next.facebook.status === 'UNKNOWN' || next.youtube.status === 'UNKNOWN') {
-      throw new Error('Video đang có trạng thái UNKNOWN. Hãy kiểm tra nền tảng tương ứng trước khi sửa trạng thái trong data/posting-tracker.json.');
+    // UNKNOWN is isolated per platform: never retry that platform automatically,
+    // but do not block the other platform from publishing.
+    if (next.facebook.status === 'UNKNOWN') {
+      console.warn('⚠️ Facebook đang UNKNOWN: bỏ qua Facebook để tránh đăng trùng; YouTube vẫn được xử lý độc lập.');
+    }
+    if (next.youtube.status === 'UNKNOWN') {
+      console.warn('⚠️ YouTube đang UNKNOWN: bỏ qua YouTube để tránh đăng trùng; Facebook vẫn được xử lý độc lập.');
     }
     if (config.dryRun) {
       console.log('🧪 DRY RUN: không tải file và không đăng. Nội dung sẽ dùng:');
@@ -68,39 +73,69 @@ async function main(): Promise<void> {
     }
 
     const videoPath = await downloadDriveVideo(driveVideo.id, driveVideo.name);
+    const failures: string[] = [];
     try {
-      if (platformNeedsPost(next.facebook)) {
-        setPlatform(next, 'facebook', { status: 'PUBLISHING', lastAttemptAt: new Date().toISOString() }); saveTracker(tracker);
+      // Facebook and YouTube are attempted independently. A failure on one
+      // platform must not prevent the other platform from publishing.
+      if (next.facebook.status !== 'UNKNOWN' && platformNeedsPost(next.facebook)) {
+        setPlatform(next, 'facebook', { status: 'PUBLISHING', lastAttemptAt: new Date().toISOString() });
+        saveTracker(tracker);
         try {
           const result = await postVideoToFacebookPage(videoPath, next.metadata);
-          setPlatform(next, 'facebook', { status: 'PUBLISHED', postId: result.id, url: result.url, publishedAt: new Date().toISOString() });
+          setPlatform(next, 'facebook', {
+            status: 'PUBLISHED',
+            postId: result.id,
+            url: result.url,
+            publishedAt: new Date().toISOString()
+          });
           saveTracker(tracker);
           console.log('✅ Facebook Page đã đăng.');
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           const uncertain = message.includes('không xác nhận được kết quả');
-          setPlatform(next, 'facebook', { status: uncertain ? 'UNKNOWN' : 'FAILED', lastAttemptAt: new Date().toISOString(), error: message });
+          setPlatform(next, 'facebook', {
+            status: uncertain ? 'UNKNOWN' : 'FAILED',
+            lastAttemptAt: new Date().toISOString(),
+            error: message
+          });
           saveTracker(tracker);
-          throw error;
+          failures.push(`Facebook: ${message}`);
+          console.error(`❌ Facebook: ${message}`);
         }
       }
 
-      if (platformNeedsPost(next.youtube)) {
-        setPlatform(next, 'youtube', { status: 'PUBLISHING', lastAttemptAt: new Date().toISOString() }); saveTracker(tracker);
+      if (next.youtube.status !== 'UNKNOWN' && platformNeedsPost(next.youtube)) {
+        setPlatform(next, 'youtube', { status: 'PUBLISHING', lastAttemptAt: new Date().toISOString() });
+        saveTracker(tracker);
         try {
           const result = await uploadToYoutube(videoPath, next.metadata);
-          setPlatform(next, 'youtube', { status: 'PUBLISHED', postId: result.id, url: result.url, publishedAt: new Date().toISOString() });
+          setPlatform(next, 'youtube', {
+            status: 'PUBLISHED',
+            postId: result.id,
+            url: result.url,
+            publishedAt: new Date().toISOString()
+          });
           saveTracker(tracker);
           console.log(`✅ YouTube đã đăng: ${result.url}`);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          setPlatform(next, 'youtube', { status: 'FAILED', lastAttemptAt: new Date().toISOString(), error: message });
+          setPlatform(next, 'youtube', {
+            status: 'FAILED',
+            lastAttemptAt: new Date().toISOString(),
+            error: message
+          });
           saveTracker(tracker);
-          throw error;
+          failures.push(`YouTube: ${message}`);
+          console.error(`❌ YouTube: ${message}`);
         }
       }
+
       saveTracker(tracker);
-      console.log('🎉 Video đã hoàn tất trên cả Facebook và YouTube.');
+      if (failures.length) {
+        console.error(`⚠️ Video chưa hoàn tất trên mọi nền tảng: ${failures.join(' | ')}`);
+      } else {
+        console.log('🎉 Các nền tảng có thể đăng đã được xử lý. Kiểm tra tracker để xác nhận trạng thái cuối.');
+      }
     } finally {
       await fs.unlink(videoPath).catch(() => {});
     }
