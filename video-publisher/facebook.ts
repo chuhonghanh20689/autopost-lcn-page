@@ -7,9 +7,20 @@ const wait = (page: Page, ms = 1000) => page.waitForTimeout(ms);
 
 async function firstVisible(locators: Locator[]): Promise<Locator | null> {
   for (const locator of locators) {
-    if (await locator.count() && await locator.last().isVisible().catch(() => false)) return locator.last();
+    const count = await locator.count().catch(() => 0);
+    for (let i = count - 1; i >= 0; i--) {
+      const candidate = locator.nth(i);
+      if (await candidate.isVisible().catch(() => false)) return candidate;
+    }
   }
   return null;
+}
+
+function reelsTabUrl(rawUrl: string): string {
+  const url = new URL(rawUrl);
+  // The Page's Reel creation entry point is exposed on its Reels tab.
+  url.searchParams.set('sk', 'reels_tab');
+  return url.toString();
 }
 
 async function bodyText(page: Page): Promise<string> {
@@ -82,7 +93,7 @@ export async function postVideoToFacebookPage(
 
   try {
     const page = context.pages()[0] || await context.newPage();
-    await page.goto(config.facebookPageUrl(), { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.goto(reelsTabUrl(config.facebookPageUrl()), { waitUntil: 'domcontentloaded', timeout: 60000 });
     await wait(page, 4000);
 
     const startText = await bodyText(page);
@@ -90,15 +101,17 @@ export async function postVideoToFacebookPage(
       throw new Error(`Không xác nhận được Page ${config.facebookPageName}. Hãy chuyển sang danh tính Page trong Facebook trước khi chạy lại; publisher không tự switch profile.`);
     }
 
-    // Click the dedicated Reel action in the Page feed composer. Never click
-    // "Share a thought" (Notes) or the regular Photo/video post action.
+    // The current Page UI exposes Reel creation on the Reels tab as a
+    // top-right link labelled "Create reel" (not a button named exactly "Reel").
+    // Navigate to that tab above, then click only this dedicated Reel action.
     const reelAction = await firstVisible([
-      page.getByRole('button', { name: /^reel$/i }).last(),
-      page.getByText('Reel', { exact: true }).last(),
+      page.getByRole('link', { name: /^(create reel|create a reel|tạo thước phim)$/i }),
+      page.getByRole('button', { name: /^(create reel|create a reel|tạo thước phim)$/i }),
+      page.getByText(/^(create reel|create a reel|tạo thước phim)$/i),
     ]);
     if (!reelAction) {
-      const excerpt = startText.slice(-1600).replace(/\s+/g, ' ');
-      throw new Error(`Không tìm thấy nút Reel trong composer của Page. Hãy cuộn đến khu vực Posts rồi chạy lại. Nội dung cuối trang: ${excerpt}`);
+      const excerpt = (await bodyText(page)).slice(-2200).replace(/\s+/g, ' ');
+      throw new Error(`Không tìm thấy nút Create reel trên tab Reels của Page. Không chuyển sang đăng bài thường. URL: ${page.url()}. Nội dung cuối trang: ${excerpt}`);
     }
     await reelAction.scrollIntoViewIfNeeded().catch(() => {});
     // Some Facebook Page layouts open the native Windows file picker
@@ -120,11 +133,11 @@ export async function postVideoToFacebookPage(
     // the Reel editor as an overlay after the selected file is attached.
     let editorText = await bodyText(page);
     let isReelEditor = /reels\/create/i.test(page.url()) ||
-      /create reel|tạo thước phim|describe your reel|mô tả thước phim/i.test(editorText);
+      /describe your reel|mô tả thước phim|add video|thêm video|select video|chọn video/i.test(editorText);
 
     if (!isReelEditor && !videoSelectedFromReelTile) {
       try {
-        await page.getByText(/create reel|describe your reel|mô tả thước phim/i).first().waitFor({
+        await page.getByText(/describe your reel|mô tả thước phim|add video|thêm video/i).first().waitFor({
           state: 'visible',
           timeout: 15000,
         });

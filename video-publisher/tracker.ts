@@ -44,8 +44,10 @@ export function platformNeedsPost(record: PlatformRecord): boolean {
 
 // Ignore already-submitted/unknown/published platform states. Only genuinely actionable
 // PENDING or FAILED records may make a Drive video eligible for selection.
-export function getNextEntry(tracker: Tracker): TrackerEntry | undefined {
+export function getNextEntry(tracker: Tracker, availableDriveFileIds: ReadonlySet<string>): TrackerEntry | undefined {
   return Object.values(tracker.entries)
+    // Keep historical tracker entries, but only publish files confirmed by the latest Drive scan.
+    .filter(e => availableDriveFileIds.has(e.driveFileId))
     .filter(e => platformNeedsPost(e.facebook) || platformNeedsPost(e.youtube))
     .sort((a, b) => Date.parse(a.createdTime) - Date.parse(b.createdTime) || a.driveFileId.localeCompare(b.driveFileId))[0];
 }

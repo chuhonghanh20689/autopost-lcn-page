@@ -50,8 +50,17 @@ async function main(): Promise<void> {
     }
     saveTracker(tracker);
 
-    const next = getNextEntry(tracker);
-    if (!next) { console.log('✅ Không còn video nào cần đăng.'); return; }
+    const availableDriveFileIds = new Set(videos.map(video => video.id));
+    const stalePendingCount = Object.values(tracker.entries).filter(entry =>
+      !availableDriveFileIds.has(entry.driveFileId) &&
+      (platformNeedsPost(entry.facebook) || platformNeedsPost(entry.youtube))
+    ).length;
+    if (stalePendingCount > 0) {
+      console.warn(`⚠️ Bỏ qua ${stalePendingCount} entry PENDING/FAILED không còn xuất hiện trong lần quét Drive này. Lịch sử tracker được giữ nguyên.`);
+    }
+
+    const next = getNextEntry(tracker, availableDriveFileIds);
+    if (!next) { console.log('✅ Không còn video hiện có trên Drive cần đăng.'); return; }
     const driveVideo = videos.find(v => v.id === next.driveFileId);
     if (!driveVideo) throw new Error(`Video ${next.driveFileId} có trong tracker nhưng không tìm thấy trong Drive.`);
 
@@ -83,13 +92,17 @@ async function main(): Promise<void> {
         try {
           const result = await postVideoToFacebookPage(videoPath, next.metadata);
           setPlatform(next, 'facebook', {
-            status: 'PUBLISHED',
+            status: result.status,
             postId: result.id,
             url: result.url,
-            publishedAt: new Date().toISOString()
+            ...(result.status === 'PUBLISHED'
+              ? { publishedAt: new Date().toISOString() }
+              : { submittedAt: new Date().toISOString(), error: result.message || 'Facebook đã nhận yêu cầu đăng Reel; cần xác minh trạng thái cuối.' })
           });
           saveTracker(tracker);
-          console.log('✅ Facebook Page đã đăng.');
+          console.log(result.status === 'PUBLISHED'
+            ? '✅ Facebook Page đã xác nhận đăng Reel.'
+            : '🟡 Facebook đã nhận Reel (SUBMITTED); giữ nguyên trạng thái để tránh đăng trùng.');
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           const uncertain = message.includes('không xác nhận được kết quả');
