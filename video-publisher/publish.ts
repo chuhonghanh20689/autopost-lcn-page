@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { config } from './config';
 import { scanDriveVideos, downloadDriveVideo } from './drive';
 import { loadTracker, saveTracker, syncDriveVideos, getNextEntry, platformNeedsPost } from './tracker';
@@ -40,7 +41,7 @@ async function main(): Promise<void> {
     const videos = await scanDriveVideos(tracker);
     console.log(`📁 Tìm thấy ${videos.length} video trong các folder cần kiểm tra.`);
     syncDriveVideos(tracker, videos);
-    saveTracker(tracker);
+    if (!config.dryRun) saveTracker(tracker);
 
     // A crash during an in-flight operation must never trigger an automatic duplicate.
     for (const entry of Object.values(tracker.entries)) {
@@ -50,7 +51,7 @@ async function main(): Promise<void> {
         }
       }
     }
-    saveTracker(tracker);
+    if (!config.dryRun) saveTracker(tracker);
 
     const availableDriveFileIds = new Set(videos.map(video => video.id));
     const stalePendingCount = Object.values(tracker.entries).filter(entry =>
@@ -69,6 +70,7 @@ async function main(): Promise<void> {
     console.log(`🎬 Video được chọn: ${next.fileName}`);
     console.log(`🕒 Tạo lúc: ${next.createdTime}`);
     console.log(`📌 Facebook: ${next.facebook.status} | YouTube: ${next.youtube.status} | Pinterest: ${next.pinterest.status}`);
+    console.log('🎵 TikTok: sẽ được gọi bằng TikTok Publisher riêng, dùng tracker Schedule 12 giờ độc lập.');
     // UNKNOWN is isolated per platform: never retry that platform automatically,
     // but do not block the other platform from publishing.
     if (next.facebook.status === 'UNKNOWN') {
@@ -98,6 +100,39 @@ async function main(): Promise<void> {
         // All three platforms receive exactly the same processed video.
         publishVideoPath = await prepareVideoWithCloudinaryOverlay(videoPath);
       }
+      // TikTok uses its own 12-hour Schedule tracker and AdsPower publisher.
+      // Run it against the exact same selected Drive video and the same prepared
+      // MP4 used by Facebook/YouTube/Pinterest. Its failure must not block the
+      // other three platforms, and its tracker remains separate.
+      console.log('\n🎵 [TikTok] Bắt đầu Schedule video dùng chung...');
+      const tsxCli = path.resolve('node_modules', 'tsx', 'dist', 'cli.mjs');
+      const tikTokResult = spawnSync(process.execPath, [
+        tsxCli,
+        path.resolve('tiktok-publisher', 'run.ts'),
+        'publish',
+      ], {
+        cwd: process.cwd(),
+        stdio: 'inherit',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          TIKTOK_SHARED_DRIVE_FILE_ID: driveVideo.id,
+          TIKTOK_SHARED_VIDEO_PATH: publishVideoPath,
+          TIKTOK_DRY_RUN: 'false',
+        },
+      });
+      if (tikTokResult.error) {
+        const message = `Không khởi chạy được TikTok Publisher: ${tikTokResult.error.message}`;
+        failures.push(`TikTok: ${message}`);
+        console.error(`❌ ${message}`);
+      } else if (tikTokResult.status !== 0) {
+        const message = `TikTok Publisher kết thúc với exit code ${tikTokResult.status}. Kiểm tra TikTok và tracker riêng trước khi retry để tránh Schedule trùng.`;
+        failures.push(`TikTok: ${message}`);
+        console.error(`❌ ${message}`);
+      } else {
+        console.log('✅ TikTok Publisher đã kết thúc; kiểm tra TIKTOK-SCHEDULE-TRACKER.json để xác nhận lịch.');
+      }
+
       // Facebook and YouTube are attempted independently. A failure on one
       // platform must not prevent the other platform from publishing.
       if (next.facebook.status !== 'UNKNOWN' && platformNeedsPost(next.facebook)) {

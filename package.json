@@ -7,13 +7,14 @@
     "fb:login": "tsx fbpost/login.ts",
     "videos:scan": "tsx video-publisher/scan.ts",
     "videos:status": "tsx video-publisher/status.ts",
-    "videos:dry-run": "tsx video-publisher/run.ts dry-run",
+    "videos:dry-run": "tsx video-publisher/dry-run-all.ts",
     "videos:publish": "tsx video-publisher/run.ts publish",
     "videos:preview": "tsx video-publisher/preview.ts",
     "tiktok:publisher": "tsx tiktok-publisher/run.ts",
     "proxy:test": "tsx video-publisher/proxy-test.ts",
     "videos:youtube:dry-run": "tsx video-publisher/youtube-only.ts dry-run",
-    "videos:youtube:publish": "tsx video-publisher/youtube-only.ts publish"
+    "videos:youtube:publish": "tsx video-publisher/youtube-only.ts publish",
+    "tiktok:dry-run": "tsx tiktok-publisher/run.ts dry-run"
   },
   "keywords": [],
   "author": "",
@@ -27,6 +28,7 @@
   "dependencies": {
     "@google/genai": "^2.18.0",
     "dotenv": "^17.4.2",
-    "https-proxy-agent": "^7.0.6"
+    "https-proxy-agent": "^7.0.6",
+    "ws": "^8.21.3"
   }
 }

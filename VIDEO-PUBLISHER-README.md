@@ -111,7 +111,7 @@ Videos stored in Drive folders whose names start with `VIDPRO_` bypass Cloudinar
 
 TikTok runs independently from the Facebook/YouTube/Pinterest publisher.
 
-1. Run `npm run tiktok:publisher`, or double-click `run-tiktok-publisher.bat`.
+1. For TikTok only, run `npm run tiktok:publisher` or double-click `run-tiktok-publisher.bat`. It automatically reads the TikTok tracker, chooses the next 12-hour slot, fills TikTok Schedule date/time, submits the schedule, and updates the tracker. There is no Y/N terminal prompt.
 2. The tool scans the same Google Drive video folders and reads each folder's Google Sheet metadata.
 3. It selects the next TikTok `PENDING` video, downloads the original MP4, opens TikTok Studio upload in Chrome, selects the file, and fills the caption from title, description, CTA, URL and hashtags.
 4. Review the video, cover, privacy and caption yourself, then click TikTok's final **Post** button manually.
@@ -155,3 +155,16 @@ when a full-text term is present. Results are sorted by `createdTime` oldest-fir
 A 2-second overlap is applied at the checkpoint boundary to avoid missing files
 with matching timestamps; already tracked files are deduplicated by Drive file ID.
 Previously tracked PENDING/FAILED records are rechecked individually.
+
+## Unified dry run (4 platforms)
+
+Run `npm run videos:dry-run` to inspect the next shared video for Facebook, YouTube, Pinterest, and TikTok. TikTok reports its independent next 12-hour schedule slot from `data/tiktok-tracker.json`. This mode does not download/upload videos, schedule or publish posts, or write either tracker. It runs both dry-run checks even if one reports an error.
+
+
+## Fully automated multi-platform run
+
+- Double-click `run-video-publisher-daily.bat` to run TikTok scheduling first, then the existing Facebook + YouTube + Pinterest publisher.
+- Double-click `run-tiktok-publisher.bat` or run `npm run tiktok:publisher` for TikTok only.
+- Both are real publishing workflows, not dry runs. Open the intended AdsPower TikTok profile with the US proxy before running.
+- TikTok's selected date/time comes from `data/tiktok-tracker.json`: the first slot is the next 09:00 or 21:00 local time; later slots are the last successful `scheduledFor` plus 12 hours.
+- The accepted schedule is recorded in the tracker. An interrupted/ambiguous submission is marked `UNKNOWN` and is not automatically retried to prevent duplicate posts.

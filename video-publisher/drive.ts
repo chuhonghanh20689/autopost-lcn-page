@@ -122,6 +122,29 @@ export async function scanDriveVideos(tracker?: Tracker): Promise<DriveVideo[]> 
   const folderById = new Map<string, DriveFile>(childFolders.map(folder => [folder.id, folder] as const));
   const videos: DriveVideo[] = [];
 
+  // Migrate older trackers that predate createdTime checkpoints. Fetch only
+  // the known file metadata (not folder contents) so they can immediately use
+  // incremental scanning instead of bootstrapping every folder again.
+  if (tracker && Object.keys(tracker.entries || {}).length) {
+    const missingDates = Object.values(tracker.entries).filter(entry => !entry.createdTime && entry.driveFileId);
+    if (missingDates.length) {
+      console.log(`  • Đang bổ sung createdTime cho ${missingDates.length} video đã có trong tracker (không quét nội dung folder)...`);
+      let migrated = 0;
+      for (const entry of missingDates) {
+        migrated++;
+        if (migrated === 1 || migrated % 10 === 0 || migrated === missingDates.length) {
+          console.log(`  • Đồng bộ mốc thời gian tracker ${migrated}/${missingDates.length}...`);
+        }
+        const file = await getDriveFile(token, entry.driveFileId);
+        if (!file) continue;
+        entry.createdTime = file.createdTime || '';
+        entry.fileName = file.name || entry.fileName;
+        const parentId = file.parents?.find(id => folderById.has(id));
+        if (parentId) entry.parentFolderId = parentId;
+      }
+    }
+  }
+
   // First run (empty tracker): bootstrap the tracker once by reading
   // all folder contents. Subsequent runs use a Drive-wide createdTime query and
   // fetch contents only for folders containing genuinely new video files.
@@ -193,10 +216,18 @@ export async function scanDriveVideos(tracker?: Tracker): Promise<DriveVideo[]> 
       const folderId = file.parents?.find(id => folderById.has(id)) || entry.parentFolderId || '';
       const folder = folderById.get(folderId);
       if (!folder) continue;
+      let metadata = entry.metadata;
+      let metadataFileId = '';
+      if (!metadata?.title || !metadata?.description) {
+        const recoveredMetadata = await readVideoMetadataForFolder(token, folder);
+        if (!recoveredMetadata) continue;
+        metadata = recoveredMetadata.metadata;
+        metadataFileId = recoveredMetadata.metadataFileId;
+      }
       videos.push({
         id: file.id, name: file.name, mimeType: file.mimeType, createdTime: file.createdTime || entry.createdTime,
         modifiedTime: file.modifiedTime, size: file.size, webViewLink: file.webViewLink,
-        parentFolderId: folder.id, parentFolderName: folder.name, metadataFileId: '', metadata: entry.metadata,
+        parentFolderId: folder.id, parentFolderName: folder.name, metadataFileId, metadata,
       });
     }
     console.log(`  • Đã khôi phục ${actionable.length} entry PENDING/FAILED cũ để kiểm tra retry.`);
