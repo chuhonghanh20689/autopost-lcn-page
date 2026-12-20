@@ -2,6 +2,9 @@ import fs from 'node:fs/promises';
 import { config } from './config';
 import type { VideoMetadata } from './types';
 import path from 'node:path';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 
 const apiBase = () => config.pinterestEnv === 'sandbox'
   ? 'https://api-sandbox.pinterest.com/v5'
@@ -95,15 +98,111 @@ async function getVideoSectionId(boardId: string): Promise<string> {
 }
 
 async function waitForMedia(mediaId: string): Promise<void> {
+  // Pinterest video processing can take longer than the previous 150-second
+  // limit. Poll at a conservative interval for up to 10 minutes before failing.
+  const pollIntervalMs = 10_000;
+  const maxAttempts = 60;
   let last = '';
-  for (let i = 0; i < 30; i++) {
+
+  for (let i = 0; i < maxAttempts; i++) {
     const status = await pinterestRequest<{ status?: string }>(`/media/${encodeURIComponent(mediaId)}`);
     last = String(status.status || '');
-    if (last.toLowerCase() === 'succeeded') return;
-    if (['failed', 'expired'].includes(last.toLowerCase())) throw new Error(`Pinterest xử lý video thất bại: ${last}`);
-    await new Promise(resolve => setTimeout(resolve, 5000));
+    const normalized = last.toLowerCase();
+
+    if (normalized === 'succeeded') return;
+    if (['failed', 'expired'].includes(normalized)) {
+      throw new Error(`Pinterest xử lý video thất bại: ${last}`);
+    }
+
+    if ((i + 1) % 6 === 0) {
+      console.log(`⏳ Pinterest vẫn đang xử lý video (${last || 'unknown'}), đã chờ ${Math.round(((i + 1) * pollIntervalMs) / 1000)} giây...`);
+    }
+    if (i < maxAttempts - 1) await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
   }
-  throw new Error(`Pinterest media upload chưa hoàn tất sau 150 giây (status=${last}). Không tự tạo Pin để tránh trạng thái không rõ.`);
+
+  throw new Error(`Pinterest media upload chưa hoàn tất sau ${Math.round((maxAttempts * pollIntervalMs) / 1000)} giây (status=${last}). Không tự tạo Pin để tránh trạng thái không rõ.`);
+}
+
+function signCloudinaryParams(params: Record<string, string>, apiSecret: string): string {
+  const canonical = Object.keys(params).filter(key => params[key] !== '').sort()
+    .map(key => `${key}=${params[key]}`).join('&');
+  return createHash('sha1').update(canonical + apiSecret, 'utf8').digest('hex');
+}
+
+async function createPinterestCoverFromVideo(videoPath: string): Promise<string> {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lcn-pinterest-cover-'));
+  const framePath = path.join(tempDir, 'sharpest-frame.jpg');
+  try {
+    // Sample the opening 0.5–3.0 seconds at 5 fps. Sobel + signalstats gives
+    // each sampled frame an edge-strength score; the highest score is used
+    // as a practical sharpness proxy without adding a new Node dependency.
+    const analysis = spawnSync('ffmpeg', [
+      '-hide_banner', '-loglevel', 'info', '-y', '-i', videoPath,
+      '-vf', 'trim=start=0.5:duration=2.5,fps=5,format=gray,sobel,signalstats,metadata=mode=print',
+      '-an', '-f', 'null', '-',
+    ], { encoding: 'utf8', windowsHide: true, timeout: 90000 });
+
+    if (analysis.error) {
+      throw new Error(`Không chạy được FFmpeg để phân tích độ nét video: ${analysis.error.message}. Hãy kiểm tra FFmpeg đã có trong PATH.`);
+    }
+    if (analysis.status !== 0) {
+      throw new Error(`FFmpeg không phân tích được độ nét video: ${(analysis.stderr || '').trim().slice(0, 1000)}`);
+    }
+
+    // metadata=mode=print writes frame metadata to FFmpeg stderr by default.
+    // Parse stderr instead of passing a Windows temp-file path into filter syntax.
+    const report = analysis.stderr || '';
+    const candidates = [...report.matchAll(/frame:\d+\s+pts:\d+\s+pts_time:([0-9.]+)[\s\S]*?lavfi\.signalstats\.YAVG=([0-9.]+)/g)]
+      .map(match => ({ time: Number(match[1]), score: Number(match[2]) }))
+      .filter(item => Number.isFinite(item.time) && Number.isFinite(item.score));
+
+    if (!candidates.length) {
+      throw new Error('FFmpeg không trả về điểm độ nét cho các frame mẫu trong 3 giây đầu video.');
+    }
+
+    const best = candidates.reduce((current, item) => item.score > current.score ? item : current);
+    const extraction = spawnSync('ffmpeg', [
+      '-hide_banner', '-loglevel', 'error', '-y', '-i', videoPath,
+      '-ss', best.time.toFixed(3), '-frames:v', '1', '-q:v', '1', framePath,
+    ], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
+    if (extraction.error) {
+      throw new Error(`Không chạy được FFmpeg để xuất frame Pinterest cover: ${extraction.error.message}`);
+    }
+    if (extraction.status !== 0) {
+      throw new Error(`FFmpeg không xuất được frame nét nhất: ${(extraction.stderr || '').trim().slice(0, 1000)}`);
+    }
+
+    const frame = await fs.readFile(framePath);
+    if (!frame.length) throw new Error('Frame nét nhất rỗng, không thể tạo Pinterest cover.');
+
+    const apiKey = config.cloudinaryApiKey();
+    const apiSecret = config.cloudinaryApiSecret();
+    const hash = createHash('sha256').update(frame).digest('hex').slice(0, 32);
+    const publicId = `lcn-pinterest-covers/${hash}`;
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const params = { overwrite: 'true', public_id: publicId, timestamp };
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(frame)], { type: 'image/jpeg' }), 'sharpest-frame.jpg');
+    form.append('api_key', apiKey);
+    form.append('timestamp', timestamp);
+    form.append('public_id', publicId);
+    form.append('overwrite', 'true');
+    form.append('signature', signCloudinaryParams(params, apiSecret));
+
+    const response = await fetch(`https://api.cloudinary.com/v1_1/${encodeURIComponent(config.cloudinaryCloudName)}/image/upload`, {
+      method: 'POST', body: form, signal: AbortSignal.timeout(60000),
+    });
+    const raw = await response.text();
+    let result: any = {};
+    try { result = raw ? JSON.parse(raw) : {}; } catch { result = { raw }; }
+    if (!response.ok || !result.secure_url) {
+      throw new Error(`Cloudinary upload Pinterest cover lỗi ${response.status}: ${result.error?.message || JSON.stringify(result).slice(0, 1200)}`);
+    }
+    console.log(`🖼️ Pinterest cover chọn frame nét nhất tại ${best.time.toFixed(2)}s (sharpness=${best.score.toFixed(2)}, đã so sánh ${candidates.length} frame).`);
+    return String(result.secure_url);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 function buildDescription(metadata: VideoMetadata): string {
@@ -147,24 +246,16 @@ function buildDescription(metadata: VideoMetadata): string {
   return result.slice(0, 800);
 }
 
-export async function uploadVideoToPinterest(videoPath: string, metadata: VideoMetadata, youtubeVideoId: string): Promise<{ id: string; url: string }> {
+export async function uploadVideoToPinterest(videoPath: string, metadata: VideoMetadata, _youtubeVideoId: string): Promise<{ id: string; url: string }> {
   const boardId = config.pinterestBoardId();
   const sectionId = await getVideoSectionId(boardId);
   const stat = await fs.stat(videoPath);
   if (stat.size <= 0) throw new Error('Video file rỗng, Pinterest upload bị hủy.');
 
-  // Pinterest requires a publicly fetchable cover image URL for video Pins.
-  // Use the public YouTube thumbnail for the same video after YouTube has published it.
-  const coverImageUrl = `https://i.ytimg.com/vi/${encodeURIComponent(youtubeVideoId)}/hqdefault.jpg`;
-  let coverReady = false;
-  for (let attempt = 0; attempt < 12; attempt++) {
-    try {
-      const coverResponse = await fetch(coverImageUrl, { method: 'GET' });
-      if (coverResponse.ok && (coverResponse.headers.get('content-type') || '').startsWith('image/')) { coverReady = true; break; }
-    } catch { /* YouTube thumbnail may take a moment to become public. */ }
-    await new Promise(resolve => setTimeout(resolve, 5000));
-  }
-  if (!coverReady) throw new Error(`YouTube thumbnail chưa sẵn sàng để Pinterest dùng làm cover: ${coverImageUrl}`);
+  // Pinterest requires a publicly fetchable cover_image_url for video Pins.
+  // Generate that cover from the sharpest sampled frame of this exact MP4; never depend on YouTube thumbnails.
+  const coverImageUrl = await createPinterestCoverFromVideo(videoPath);
+  console.log('🖼️ Pinterest cover được tạo từ frame nét nhất trong 3 giây đầu video.');
   const registered = await pinterestRequest<{ media_id: string; upload_url: string; upload_parameters: Record<string, string> }>('/media', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ media_type: 'video' }),
   });
