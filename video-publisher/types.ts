@@ -1,4 +1,4 @@
-export type PlatformStatus = 'PENDING' | 'PUBLISHING' | 'PUBLISHED' | 'SUBMITTED' | 'FAILED' | 'UNKNOWN';
+export type PlatformStatus = 'PENDING' | 'PUBLISHING' | 'PUBLISHED' | 'SUBMITTED' | 'FAILED' | 'UNKNOWN' | 'SKIPPED';
 
 export type VideoMetadata = {
   title: string;
@@ -37,14 +37,16 @@ export type TrackerEntry = {
   fileName: string;
   createdTime: string;
   folderName: string;
+  parentFolderId?: string;
   metadata: VideoMetadata;
   facebook: PlatformRecord;
   youtube: PlatformRecord;
+  pinterest: PlatformRecord;
   updatedAt: string;
 };
 
 export type Tracker = {
-  version: 1;
+  version: 3;
   updatedAt: string;
   lastCompletedDate?: string;
   entries: Record<string, TrackerEntry>;

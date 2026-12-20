@@ -5,6 +5,8 @@ import { scanDriveVideos, downloadDriveVideo } from './drive';
 import { loadTracker, saveTracker, syncDriveVideos, getNextEntry, platformNeedsPost } from './tracker';
 import { postVideoToFacebookPage } from './facebook';
 import { uploadToYoutube } from './youtube';
+import { uploadVideoToPinterest } from './pinterest';
+import { prepareVideoWithCloudinaryOverlay } from './cloudinary-overlay';
 import type { PlatformRecord, TrackerEntry } from './types';
 
 const lockFile = `${config.trackerFile}.lock`;
@@ -25,7 +27,7 @@ function releaseLock(): void {
   try { fs.unlinkSync(lockFile); } catch { /* ignore */ }
 }
 
-function setPlatform(entry: TrackerEntry, platform: 'facebook' | 'youtube', record: PlatformRecord): void {
+function setPlatform(entry: TrackerEntry, platform: 'facebook' | 'youtube' | 'pinterest', record: PlatformRecord): void {
   entry[platform] = record;
   entry.updatedAt = new Date().toISOString();
 }
@@ -33,16 +35,16 @@ function setPlatform(entry: TrackerEntry, platform: 'facebook' | 'youtube', reco
 async function main(): Promise<void> {
   acquireLock();
   try {
-    console.log('🔎 Đang quét Drive và đọc metadata...');
-    const videos = await scanDriveVideos();
-    console.log(`📁 Tìm thấy ${videos.length} video hợp lệ.`);
     const tracker = loadTracker();
+    console.log('🔎 Đang quét tăng dần Drive theo mốc tracker...');
+    const videos = await scanDriveVideos(tracker);
+    console.log(`📁 Tìm thấy ${videos.length} video trong các folder cần kiểm tra.`);
     syncDriveVideos(tracker, videos);
     saveTracker(tracker);
 
     // A crash during an in-flight operation must never trigger an automatic duplicate.
     for (const entry of Object.values(tracker.entries)) {
-      for (const platform of ['facebook', 'youtube'] as const) {
+      for (const platform of ['facebook', 'youtube', 'pinterest'] as const) {
         if (entry[platform].status === 'PUBLISHING') {
           entry[platform] = { status: 'UNKNOWN', lastAttemptAt: entry[platform].lastAttemptAt, error: 'Tiến trình trước bị dừng khi đang đăng. Hãy kiểm tra nền tảng trước khi đặt lại trạng thái.' };
         }
@@ -53,7 +55,7 @@ async function main(): Promise<void> {
     const availableDriveFileIds = new Set(videos.map(video => video.id));
     const stalePendingCount = Object.values(tracker.entries).filter(entry =>
       !availableDriveFileIds.has(entry.driveFileId) &&
-      (platformNeedsPost(entry.facebook) || platformNeedsPost(entry.youtube))
+      (platformNeedsPost(entry.facebook) || platformNeedsPost(entry.youtube) || platformNeedsPost(entry.pinterest))
     ).length;
     if (stalePendingCount > 0) {
       console.warn(`⚠️ Bỏ qua ${stalePendingCount} entry PENDING/FAILED không còn xuất hiện trong lần quét Drive này. Lịch sử tracker được giữ nguyên.`);
@@ -66,31 +68,43 @@ async function main(): Promise<void> {
 
     console.log(`🎬 Video được chọn: ${next.fileName}`);
     console.log(`🕒 Tạo lúc: ${next.createdTime}`);
-    console.log(`📌 Facebook: ${next.facebook.status} | YouTube: ${next.youtube.status}`);
+    console.log(`📌 Facebook: ${next.facebook.status} | YouTube: ${next.youtube.status} | Pinterest: ${next.pinterest.status}`);
     // UNKNOWN is isolated per platform: never retry that platform automatically,
     // but do not block the other platform from publishing.
     if (next.facebook.status === 'UNKNOWN') {
       console.warn('⚠️ Facebook đang UNKNOWN: bỏ qua Facebook để tránh đăng trùng; YouTube vẫn được xử lý độc lập.');
     }
     if (next.youtube.status === 'UNKNOWN') {
-      console.warn('⚠️ YouTube đang UNKNOWN: bỏ qua YouTube để tránh đăng trùng; Facebook vẫn được xử lý độc lập.');
+      console.warn('⚠️ YouTube đang UNKNOWN: bỏ qua YouTube để tránh đăng trùng; các nền tảng khác được xử lý theo điều kiện phụ thuộc.');
     }
+    if (next.pinterest.status === 'UNKNOWN') console.warn('⚠️ Pinterest đang UNKNOWN: bỏ qua để tránh tạo Pin trùng.');
     if (config.dryRun) {
       console.log('🧪 DRY RUN: không tải file và không đăng. Nội dung sẽ dùng:');
-      console.log(JSON.stringify({ title: next.metadata.title, description: next.metadata.description, cta: next.metadata.cta, hashtag: next.metadata.hashtag, url: next.metadata.url }, null, 2));
+      console.log(JSON.stringify({ title: next.metadata.title, description: next.metadata.description, cta: next.metadata.cta, hashtag: next.metadata.hashtag, url: next.metadata.url, pinterestBoardId: process.env.PINTEREST_BOARD_ID || '(missing)', pinterestVideoSectionName: process.env.PINTEREST_VIDEO_SECTION_NAME || 'Videos' }, null, 2));
       return;
     }
 
     const videoPath = await downloadDriveVideo(driveVideo.id, driveVideo.name);
+    let publishVideoPath = videoPath;
     const failures: string[] = [];
     try {
+      // VIDPRO-generated videos already have their own visual treatment.
+      // Do not add the LCN Social Cloudinary labels to those videos.
+      if (/^VIDPRO(?:_|$)/i.test(driveVideo.parentFolderName)) {
+        console.log(`🎬 Video thuộc folder VidPro (${driveVideo.parentFolderName}): bỏ qua Cloudinary text overlay.`);
+        publishVideoPath = videoPath;
+      } else {
+        // Prepare one shared Cloudinary-rendered MP4 before publishing anywhere.
+        // All three platforms receive exactly the same processed video.
+        publishVideoPath = await prepareVideoWithCloudinaryOverlay(videoPath);
+      }
       // Facebook and YouTube are attempted independently. A failure on one
       // platform must not prevent the other platform from publishing.
       if (next.facebook.status !== 'UNKNOWN' && platformNeedsPost(next.facebook)) {
         setPlatform(next, 'facebook', { status: 'PUBLISHING', lastAttemptAt: new Date().toISOString() });
         saveTracker(tracker);
         try {
-          const result = await postVideoToFacebookPage(videoPath, next.metadata);
+          const result = await postVideoToFacebookPage(publishVideoPath, next.metadata);
           setPlatform(next, 'facebook', {
             status: result.status,
             postId: result.id,
@@ -121,7 +135,7 @@ async function main(): Promise<void> {
         setPlatform(next, 'youtube', { status: 'PUBLISHING', lastAttemptAt: new Date().toISOString() });
         saveTracker(tracker);
         try {
-          const result = await uploadToYoutube(videoPath, next.metadata);
+          const result = await uploadToYoutube(publishVideoPath, next.metadata);
           setPlatform(next, 'youtube', {
             status: 'PUBLISHED',
             postId: result.id,
@@ -143,6 +157,32 @@ async function main(): Promise<void> {
         }
       }
 
+      // Pinterest video Pins run after Facebook + YouTube. YouTube's public
+      // thumbnail is used as Pinterest's required cover_image_url. Facebook
+      // SUBMITTED counts as accepted; UNKNOWN/FAILED never silently advances.
+      const facebookAccepted = ['PUBLISHED', 'SUBMITTED'].includes(next.facebook.status);
+      const youtubePublished = next.youtube.status === 'PUBLISHED';
+      if (!next.pinterest.status || (next.pinterest.status !== 'UNKNOWN' && platformNeedsPost(next.pinterest))) {
+        if (facebookAccepted && youtubePublished) {
+          setPlatform(next, 'pinterest', { status: 'PUBLISHING', lastAttemptAt: new Date().toISOString() });
+          saveTracker(tracker);
+          try {
+            const result = await uploadVideoToPinterest(publishVideoPath, next.metadata, next.youtube.postId || '');
+            setPlatform(next, 'pinterest', { status: 'PUBLISHED', postId: result.id, url: result.url, publishedAt: new Date().toISOString() });
+            saveTracker(tracker);
+            console.log(`✅ Pinterest Video Pin đã đăng: ${result.url}`);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            setPlatform(next, 'pinterest', { status: 'FAILED', lastAttemptAt: new Date().toISOString(), error: message });
+            saveTracker(tracker);
+            failures.push(`Pinterest: ${message}`);
+            console.error(`❌ Pinterest: ${message}`);
+          }
+        } else {
+          console.log(`⏳ Pinterest đang chờ Facebook (PUBLISHED/SUBMITTED) và YouTube (PUBLISHED). FB=${next.facebook.status}, YT=${next.youtube.status}.`);
+        }
+      }
+
       saveTracker(tracker);
       if (failures.length) {
         console.error(`⚠️ Video chưa hoàn tất trên mọi nền tảng: ${failures.join(' | ')}`);
@@ -150,6 +190,7 @@ async function main(): Promise<void> {
         console.log('🎉 Các nền tảng có thể đăng đã được xử lý. Kiểm tra tracker để xác nhận trạng thái cuối.');
       }
     } finally {
+      if (publishVideoPath !== videoPath) await fs.unlink(publishVideoPath).catch(() => {});
       await fs.unlink(videoPath).catch(() => {});
     }
   } finally {

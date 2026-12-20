@@ -49,3 +49,8 @@ fbpost/data/daily-batch.json
 /data/posting-tracker.json
 /data/posting-tracker.json.lock
 /data/tmp/
+
+# TikTok publisher local browser session and tracker
+/tiktok-publisher/.browser-profile/
+/data/tiktok-tracker.json
+/data/tiktok-tracker.json.tmp
