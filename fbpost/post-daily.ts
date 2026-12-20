@@ -1,4 +1,5 @@
 import { chromium, BrowserContext, Locator, Page } from "@playwright/test";
+import { spawnSync } from "child_process";
 import fs from "fs";
 import path from "path";
 
@@ -983,7 +984,7 @@ async function main(): Promise<void> {
   /*
    * 1. Đọc daily-batch.json
    */
-  const batch =
+  let batch =
     readJson<DailyBatch>(
       BATCH_FILE
     );
@@ -1057,7 +1058,7 @@ async function main(): Promise<void> {
   /*
    * 3. State
    */
-  const state =
+  let state =
     readJson<PostingState>(
       STATE_FILE
     );
@@ -1076,9 +1077,48 @@ async function main(): Promise<void> {
     state.nextGroupIndex !==
     batch.startGroupIndex
   ) {
-    throw new Error(
-      "Batch không khớp posting-state. " +
-      "Dừng để tránh đăng nhầm group."
+    console.log(
+      "\n⚠️ Batch cũ không còn khớp posting-state. Tự tạo lại batch từ group kế tiếp để tránh đăng trùng..."
+    );
+
+    const prepareScript = path.join(
+      ROOT,
+      "prepare-daily-batch.ts"
+    );
+    const prepareResult = spawnSync(
+      "npx",
+      ["tsx", prepareScript],
+      {
+        cwd: path.resolve(ROOT, ".."),
+        stdio: "inherit",
+        env: process.env,
+        shell: process.platform === "win32",
+      }
+    );
+
+    if (prepareResult.status !== 0) {
+      throw new Error(
+        "Không thể tự tạo lại daily-batch. Hãy chạy fbpost\\prepare-daily-batch.ts trước."
+      );
+    }
+
+    batch = readJson<DailyBatch>(BATCH_FILE);
+    state = readJson<PostingState>(STATE_FILE);
+
+    if (state.campaign !== batch.campaign) {
+      throw new Error(
+        `Campaign state (${state.campaign}) không khớp batch mới (${batch.campaign}).`
+      );
+    }
+
+    if (state.nextGroupIndex !== batch.startGroupIndex) {
+      throw new Error(
+        `Batch mới vẫn không khớp posting-state (state=${state.nextGroupIndex}, batch=${batch.startGroupIndex}). Dừng để tránh đăng nhầm group.`
+      );
+    }
+
+    console.log(
+      `✅ Đã đồng bộ batch mới: group ${batch.startGroupIndex + 1} → ${batch.endGroupIndex + 1}.`
     );
   }
 
