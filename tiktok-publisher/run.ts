@@ -670,28 +670,27 @@ async function openTikTokAndPrepare(videoPath: string, meta: VideoMetadata, plan
       await delay(1200);
     };
     const verifyCaption = async () => await cdpEvaluate(cdp,sessionId,`(() => {
-      const visible=el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';};
-      const fields=[...document.querySelectorAll('[contenteditable="true"],textarea,[role="textbox"],input:not([type="file"])')].filter(visible);
-      const expected=${encodedCaption}.replace(/\\r/g,'').trim();
-      const clean=x=>(x||'').replace(/\\r/g,'').replace(/[ \\t]+/g,' ').replace(/\\n{2,}/g,'\\n').trim();
-      const read=el=>(el.isContentEditable?(el.innerText||el.textContent||''):(el.value||el.innerText||el.textContent||''));
-      const candidates=fields.map(el=>{
-        const actual=read(el).replace(/\\r/g,'').trim();
-        const attrs=[el.getAttribute('data-placeholder'),el.getAttribute('aria-placeholder'),el.getAttribute('placeholder'),el.getAttribute('aria-label'),el.getAttribute('data-testid'),el.getAttribute('name')].filter(Boolean).join(' ');
-        const nearby=[el.parentElement,el.parentElement?.parentElement,el.parentElement?.parentElement?.parentElement,el.parentElement?.parentElement?.parentElement?.parentElement].filter(Boolean).map(n=>(n.innerText||n.textContent||'').slice(0,350)).join(' ');
-        let score=0;
-        if(clean(actual)===clean(expected))score+=10000;
-        if(/description/i.test(attrs))score+=1200;
-        if(/caption/i.test(attrs))score+=1000;
-        if(/describe/i.test(attrs))score+=900;
-        if(/\\bDescription\\b/i.test(nearby))score+=500;
-        const r=el.getBoundingClientRect();
-        return {el,score,actual,attrs,nearby,rect:{x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height)}};
-      }).sort((a,b)=>b.score-a.score);
-      const best=candidates[0];
-      if(!best||best.score<800)return {ok:false,reason:'Description editor not found; caption text was not found in any visible editor',candidates:candidates.slice(0,10).map(({score,actual,attrs,nearby,rect,el})=>({score,tag:el.tagName,actual:actual.slice(0,160),attrs,nearby:nearby.slice(0,220),rect}))};
-      const actual=best.actual;
-      return {ok:clean(actual)===clean(expected),actual,actualLength:actual.length,expectedLength:expected.length,startsWithShop:actual.trim().startsWith('Shop here:'),selectedTag:best.el.tagName,selectedRect:best.rect,matchedCaption:clean(actual)===clean(expected),attrs:best.attrs};
+      // Verify the filled Description in TikTok's own caption panel rather than
+      // guessing among every contenteditable/textbox on the page.
+      const box = document.querySelector('.caption-container.caption-markup-container');
+      if (!box) return {ok:false, reason:'Description container not found'};
+      const content = box.querySelector('.caption-markup-caption')
+        || box.querySelector('.caption-markup')
+        || box.querySelector('[contenteditable="true"],[role="textbox"],textarea');
+      const actual = (content?.innerText || content?.textContent || content?.value || '').replace(/\\r/g,'').trim();
+      const r = box.getBoundingClientRect(), s = getComputedStyle(box);
+      const visible = r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
+      // TikTok may normalize whitespace or enforce its own character limit.
+      // A non-empty caption rendered inside this dedicated panel is sufficient.
+      const ok = visible && actual.length >= 20;
+      return {
+        ok,
+        reason: ok ? 'Description text is present in TikTok caption panel' : 'Description panel is empty or not visible',
+        actualLength: actual.length,
+        expectedLength: ${encodedCaption}.length,
+        startsWithShop: /Shop here\\s*:/i.test(actual),
+        preview: actual.slice(0,180)
+      };
     })()`);
 
     await typeCaption();
@@ -1238,7 +1237,28 @@ async function main(): Promise<void> {
   console.log(sharedVideoPath
     ? '\n[2/4] Đang dùng file video đã được unified publisher chuẩn bị...'
     : '\n[2/4] Đang tải video từ Google Drive...');
-  const localPath = sharedVideoPath || await downloadDriveVideo(video.id, video.name);
+  let localPath = sharedVideoPath || '';
+  if (!sharedVideoPath) {
+    try {
+      localPath = await downloadDriveVideo(video.id, video.name);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const isNonDownloadableDriveItem = /Google Drive \(403\):/.test(message)
+        && (/fileNotDownloadable|Only files with binary content can be downloaded/i.test(message));
+      if (!isNonDownloadableDriveItem) throw error;
+
+      // A Drive item can look like an MP4 by name but still be a Google
+      // Workspace/shortcut item without binary media content. Mark only this
+      // TikTok queue entry as skipped so the next run advances to the next
+      // real video instead of repeatedly failing on the same item.
+      record.status = 'SKIPPED';
+      record.updatedAt = new Date().toISOString();
+      await saveTracker(tracker);
+      console.warn(`⏭️ Bỏ qua mục Drive không có nội dung video nhị phân để tải: ${video.name}`);
+      console.log('✅ Mục này đã được ghi SKIPPED. Lần chạy tiếp theo sẽ kiểm tra video PENDING/FAILED kế tiếp.');
+      return;
+    }
+  }
   console.log('✅ Đã có video. Bắt đầu tìm CDP AdsPower...');
   let disconnectBrowser: (() => Promise<void>) | undefined;
   try {

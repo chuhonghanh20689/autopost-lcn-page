@@ -113,6 +113,108 @@ async function readVideoMetadataForFolder(token: string, folder: DriveFile): Pro
   return { metadata: await readMetadata(token, sheets[0].id), metadataFileId: sheets[0].id };
 }
 
+
+type DriveChange = { fileId: string; removed?: boolean; file?: DriveFile & { trashed?: boolean } };
+type DriveChangesPage = { changes?: DriveChange[]; nextPageToken?: string; newStartPageToken?: string };
+type DriveIndexState = {
+  version: 1;
+  updatedAt: string;
+  pageToken: string;
+  videos: Record<string, DriveVideo>;
+};
+
+function isDownloadableVideo(file: DriveFile): boolean {
+  // Google Workspace files can have arbitrary names; they are never binary MP4s.
+  if (file.mimeType.startsWith('application/vnd.google-apps.')) return false;
+  return file.mimeType.startsWith('video/') || /\.mp4$/i.test(file.name);
+}
+
+function driveIndexPath(): string {
+  return path.join(path.dirname(config.trackerFile), 'drive-video-index.json');
+}
+
+async function loadDriveIndex(): Promise<DriveIndexState | null> {
+  try {
+    const parsed = JSON.parse(await fs.readFile(driveIndexPath(), 'utf8')) as DriveIndexState;
+    if (parsed.version !== 1 || !parsed.pageToken || !parsed.videos) return null;
+    return parsed;
+  } catch { return null; }
+}
+
+async function saveDriveIndex(state: DriveIndexState): Promise<void> {
+  state.updatedAt = new Date().toISOString();
+  const file = driveIndexPath();
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const temp = `${file}.tmp`;
+  await fs.writeFile(temp, JSON.stringify(state), 'utf8');
+  await fs.rename(temp, file);
+}
+
+async function getChangesStartToken(token: string): Promise<string> {
+  const params = new URLSearchParams({
+    supportsAllDrives: 'true',
+    fields: 'startPageToken',
+  });
+  const result = await googleApi<{ startPageToken?: string }>(
+    `https://www.googleapis.com/drive/v3/changes/startPageToken?${params}`, token,
+  );
+  if (!result.startPageToken) throw new Error('Google Drive không trả về Changes startPageToken.');
+  return result.startPageToken;
+}
+
+async function readDriveChanges(token: string, startToken: string): Promise<{ changes: DriveChange[]; nextToken: string }> {
+  const changes: DriveChange[] = [];
+  let pageToken = startToken;
+  let nextToken = '';
+  do {
+    const params = new URLSearchParams({
+      pageToken,
+      pageSize: '1000',
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: 'true',
+      fields: 'nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,createdTime,modifiedTime,size,webViewLink,parents,trashed))',
+    });
+    const page = await googleApi<DriveChangesPage>(
+      `https://www.googleapis.com/drive/v3/changes?${params}`, token,
+    );
+    changes.push(...(page.changes || []));
+    if (page.nextPageToken) pageToken = page.nextPageToken;
+    else {
+      nextToken = page.newStartPageToken || '';
+      break;
+    }
+  } while (true);
+  if (!nextToken) throw new Error('Google Drive Changes API không trả về newStartPageToken.');
+  return { changes, nextToken };
+}
+
+async function metadataForFolder(
+  token: string, folder: DriveFile, cache: Map<string, { metadata: VideoMetadata; metadataFileId: string } | null>,
+): Promise<{ metadata: VideoMetadata; metadataFileId: string } | null> {
+  if (cache.has(folder.id)) return cache.get(folder.id)!;
+  const value = await readVideoMetadataForFolder(token, folder);
+  cache.set(folder.id, value);
+  return value;
+}
+
+async function makeDriveVideo(
+  token: string, file: DriveFile, folderById: Map<string, DriveFile>,
+  cache: Map<string, { metadata: VideoMetadata; metadataFileId: string } | null>,
+): Promise<DriveVideo | null> {
+  if (!isDownloadableVideo(file)) return null;
+  const parentId = file.parents?.find(id => folderById.has(id));
+  if (!parentId) return null;
+  const folder = folderById.get(parentId)!;
+  const meta = await metadataForFolder(token, folder, cache);
+  if (!meta) return null;
+  return {
+    id: file.id, name: file.name, mimeType: file.mimeType, createdTime: file.createdTime || '',
+    modifiedTime: file.modifiedTime, size: file.size, webViewLink: file.webViewLink,
+    parentFolderId: folder.id, parentFolderName: folder.name,
+    metadataFileId: meta.metadataFileId, metadata: meta.metadata,
+  };
+}
+
 export async function scanDriveVideos(tracker?: Tracker): Promise<DriveVideo[]> {
   console.log('  • Đang làm mới Google OAuth token...');
   const token = await getAccessToken(config.driveClientId(), config.driveClientSecret(), config.driveRefreshToken());
@@ -120,120 +222,132 @@ export async function scanDriveVideos(tracker?: Tracker): Promise<DriveVideo[]> 
   const rootItems = await listChildren(token, config.driveFolderId);
   const childFolders = rootItems.filter(f => f.mimeType === 'application/vnd.google-apps.folder');
   const folderById = new Map<string, DriveFile>(childFolders.map(folder => [folder.id, folder] as const));
-  const videos: DriveVideo[] = [];
+  const metadataCache = new Map<string, { metadata: VideoMetadata; metadataFileId: string } | null>();
 
-  // Migrate older trackers that predate createdTime checkpoints. Fetch only
-  // the known file metadata (not folder contents) so they can immediately use
-  // incremental scanning instead of bootstrapping every folder again.
-  if (tracker && Object.keys(tracker.entries || {}).length) {
-    const missingDates = Object.values(tracker.entries).filter(entry => !entry.createdTime && entry.driveFileId);
-    if (missingDates.length) {
-      console.log(`  • Đang bổ sung createdTime cho ${missingDates.length} video đã có trong tracker (không quét nội dung folder)...`);
-      let migrated = 0;
-      for (const entry of missingDates) {
-        migrated++;
-        if (migrated === 1 || migrated % 10 === 0 || migrated === missingDates.length) {
-          console.log(`  • Đồng bộ mốc thời gian tracker ${migrated}/${missingDates.length}...`);
-        }
-        const file = await getDriveFile(token, entry.driveFileId);
-        if (!file) continue;
-        entry.createdTime = file.createdTime || '';
-        entry.fileName = file.name || entry.fileName;
-        const parentId = file.parents?.find(id => folderById.has(id));
-        if (parentId) entry.parentFolderId = parentId;
+  let state = await loadDriveIndex();
+
+  // Bootstrap exactly once. Capture the change token before the initial folder
+  // scan, then replay changes made during that scan before committing the token.
+  if (!state) {
+    console.log(`  • Chưa có Drive index; quét khởi tạo ${childFolders.length} folder một lần duy nhất...`);
+    const bootstrapToken = await getChangesStartToken(token);
+    const videos: Record<string, DriveVideo> = {};
+    const sortedFolders = [...childFolders].sort((a, b) =>
+      Date.parse(a.createdTime || '') - Date.parse(b.createdTime || '') || a.id.localeCompare(b.id)
+    );
+    for (let i = 0; i < sortedFolders.length; i++) {
+      const folder = sortedFolders[i];
+      console.log(`  • Bootstrap folder ${i + 1}/${sortedFolders.length}: ${folder.name}`);
+      const contents = await listChildren(token, folder.id);
+      const videoFiles = contents.filter(isDownloadableVideo);
+      if (!videoFiles.length) continue;
+      const meta = await metadataForFolder(token, folder, metadataCache);
+      if (!meta) continue;
+      for (const file of videoFiles) {
+        videos[file.id] = {
+          id: file.id, name: file.name, mimeType: file.mimeType, createdTime: file.createdTime || '',
+          modifiedTime: file.modifiedTime, size: file.size, webViewLink: file.webViewLink,
+          parentFolderId: folder.id, parentFolderName: folder.name,
+          metadataFileId: meta.metadataFileId, metadata: meta.metadata,
+        };
       }
+    }
+    const replay = await readDriveChanges(token, bootstrapToken);
+    for (const change of replay.changes) {
+      if (change.removed || change.file?.trashed) {
+        delete videos[change.fileId];
+        continue;
+      }
+      if (!change.file) continue;
+      const next = await makeDriveVideo(token, change.file, folderById, metadataCache);
+      if (next) videos[next.id] = next;
+      else delete videos[change.fileId];
+    }
+    state = {
+      version: 1, updatedAt: new Date().toISOString(),
+      pageToken: replay.nextToken, videos,
+    };
+    await saveDriveIndex(state);
+    console.log(`  • Bootstrap hoàn tất: đã index ${Object.keys(videos).length} video. Các lần sau chỉ đọc Drive Changes.`);
+  } else {
+    console.log(`  • Drive index đã có ${Object.keys(state.videos).length} video; chỉ đọc thay đổi mới, không quét lại nội dung folder.`);
+    try {
+      const delta = await readDriveChanges(token, state.pageToken);
+      for (const change of delta.changes) {
+        if (change.removed || change.file?.trashed) {
+          delete state.videos[change.fileId];
+          continue;
+        }
+        if (!change.file) continue;
+        const next = await makeDriveVideo(token, change.file, folderById, metadataCache);
+        if (next) state.videos[next.id] = next;
+        else delete state.videos[change.fileId];
+      }
+      state.pageToken = delta.nextToken;
+      await saveDriveIndex(state);
+      console.log(`  • Drive Changes: nhận ${delta.changes.length} thay đổi; index hiện có ${Object.keys(state.videos).length} video.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/Google API 410:|page token.*(expired|invalid)|start page token/i.test(message)) throw error;
+      console.warn('⚠️ Drive Changes token đã hết hạn; thực hiện bootstrap lại index một lần để đồng bộ, không đánh dấu hết video.');
+      const bootstrapToken = await getChangesStartToken(token);
+      const videos: Record<string, DriveVideo> = {};
+      for (let i = 0; i < childFolders.length; i++) {
+        const folder = childFolders[i];
+        console.log(`  • Rebuild index folder ${i + 1}/${childFolders.length}: ${folder.name}`);
+        const contents = await listChildren(token, folder.id);
+        const videoFiles = contents.filter(isDownloadableVideo);
+        if (!videoFiles.length) continue;
+        const meta = await metadataForFolder(token, folder, metadataCache);
+        if (!meta) continue;
+        for (const file of videoFiles) {
+          videos[file.id] = {
+            id: file.id, name: file.name, mimeType: file.mimeType, createdTime: file.createdTime || '',
+            modifiedTime: file.modifiedTime, size: file.size, webViewLink: file.webViewLink,
+            parentFolderId: folder.id, parentFolderName: folder.name,
+            metadataFileId: meta.metadataFileId, metadata: meta.metadata,
+          };
+        }
+      }
+      const replay = await readDriveChanges(token, bootstrapToken);
+      for (const change of replay.changes) {
+        if (change.removed || change.file?.trashed) { delete videos[change.fileId]; continue; }
+        if (!change.file) continue;
+        const next = await makeDriveVideo(token, change.file, folderById, metadataCache);
+        if (next) videos[next.id] = next;
+        else delete videos[change.fileId];
+      }
+      state = { version: 1, updatedAt: new Date().toISOString(), pageToken: replay.nextToken, videos };
+      await saveDriveIndex(state);
     }
   }
 
-  // First run (empty tracker): bootstrap the tracker once by reading
-  // all folder contents. Subsequent runs use a Drive-wide createdTime query and
-  // fetch contents only for folders containing genuinely new video files.
-  const checkpoint = tracker ? getLatestKnownCheckpoint(tracker) : null;
-  if (!tracker || !checkpoint) {
-    console.log(`  • Tracker chưa có video nào; quét khởi tạo ${childFolders.length} folder.`);
-    const sortedFolders = childFolders.sort((a, b) =>
-      Date.parse(a.createdTime || '') - Date.parse(b.createdTime || '') || a.id.localeCompare(b.id)
-    );
-    let index = 0;
-    for (const folder of sortedFolders) {
-      index++;
-      console.log(`  • Đang quét folder khởi tạo ${index}/${sortedFolders.length}: ${folder.name}`);
-      const contents = await listChildren(token, folder.id);
-      const videoFiles = contents.filter(f => f.mimeType.startsWith('video/') || /\\.mp4$/i.test(f.name));
-      if (!videoFiles.length) continue;
-      const sheets = contents.filter(f => f.mimeType === 'application/vnd.google-apps.spreadsheet');
-      if (!sheets.length) {
-        console.warn(`⚠️ Bỏ qua folder ${folder.name}: không tìm thấy Google Sheet metadata.`);
-        continue;
-      }
-      const metadata = await readMetadata(token, sheets[0].id);
-      for (const video of videoFiles) {
-        videos.push({
-          id: video.id, name: video.name, mimeType: video.mimeType, createdTime: video.createdTime,
-          modifiedTime: video.modifiedTime, size: video.size, webViewLink: video.webViewLink,
-          parentFolderId: folder.id, parentFolderName: folder.name, metadataFileId: sheets[0].id, metadata,
-        });
-      }
-    }
-  } else {
-    console.log(`  • Checkpoint video mới nhất đã có trong tracker: ${checkpoint}`);
-    console.log('  • Đang tìm trực tiếp video Drive được tạo sau checkpoint (không mở lại toàn bộ folder)...');
-    const recentFiles = await listRecentVideos(token, checkpoint);
-    const recentByFolder = new Map<string, DriveFile[]>();
-    for (const file of recentFiles) {
-      const parentId = file.parents?.find(id => folderById.has(id));
-      if (!parentId) continue; // Ignore unrelated videos outside the configured autovideo folder.
-      const group = recentByFolder.get(parentId) || [];
-      group.push(file);
-      recentByFolder.set(parentId, group);
-    }
-    console.log(`  • Drive tìm thấy ${recentFiles.length} video mới trên tài khoản; ${[...recentByFolder.values()].reduce((n, a) => n + a.length, 0)} video thuộc autovideo.`);
-
-    for (const [folderId, files] of recentByFolder) {
-      const folder = folderById.get(folderId)!;
-      const folderMetadata = await readVideoMetadataForFolder(token, folder);
-      if (!folderMetadata) continue;
-      for (const video of files) {
-        videos.push({
-          id: video.id, name: video.name, mimeType: video.mimeType, createdTime: video.createdTime,
-          modifiedTime: video.modifiedTime, size: video.size, webViewLink: video.webViewLink,
-          parentFolderId: folder.id, parentFolderName: folder.name, metadataFileId: folderMetadata.metadataFileId, metadata: folderMetadata.metadata,
-        });
-      }
-    }
-
-    // Re-fetch only previously tracked PENDING/FAILED files, regardless of age.
-    // This preserves FIFO retries and prevents a newer success from skipping an older failure.
+  // Recover tracked actionable items missing from the central index (e.g. old
+  // tracker records created before this index existed). Only fetch those IDs.
+  if (tracker) {
     const actionable = Object.values(tracker.entries || {}).filter(entry =>
       [entry.facebook, entry.youtube, entry.pinterest].some(record =>
         record?.status === 'PENDING' || record?.status === 'FAILED'
       )
     );
     for (const entry of actionable) {
-      if (videos.some(video => video.id === entry.driveFileId)) continue;
+      if (state.videos[entry.driveFileId]) continue;
       const file = await getDriveFile(token, entry.driveFileId);
-      if (!file || !(file.mimeType.startsWith('video/') || /\\.mp4$/i.test(file.name))) continue;
-      const folderId = file.parents?.find(id => folderById.has(id)) || entry.parentFolderId || '';
-      const folder = folderById.get(folderId);
+      if (!file || !isDownloadableVideo(file)) continue;
+      const parentId = file.parents?.find(id => folderById.has(id)) || entry.parentFolderId || '';
+      const folder = folderById.get(parentId);
       if (!folder) continue;
-      let metadata = entry.metadata;
-      let metadataFileId = '';
-      if (!metadata?.title || !metadata?.description) {
-        const recoveredMetadata = await readVideoMetadataForFolder(token, folder);
-        if (!recoveredMetadata) continue;
-        metadata = recoveredMetadata.metadata;
-        metadataFileId = recoveredMetadata.metadataFileId;
-      }
-      videos.push({
-        id: file.id, name: file.name, mimeType: file.mimeType, createdTime: file.createdTime || entry.createdTime,
-        modifiedTime: file.modifiedTime, size: file.size, webViewLink: file.webViewLink,
-        parentFolderId: folder.id, parentFolderName: folder.name, metadataFileId, metadata,
-      });
+      const next = await makeDriveVideo(token, file, folderById, metadataCache);
+      if (next) state.videos[next.id] = next;
     }
-    console.log(`  • Đã khôi phục ${actionable.length} entry PENDING/FAILED cũ để kiểm tra retry.`);
+    if (actionable.length) await saveDriveIndex(state);
   }
 
-  return videos.sort((a, b) => Date.parse(a.createdTime) - Date.parse(b.createdTime) || a.id.localeCompare(b.id));
+  const result = Object.values(state.videos).sort((a, b) =>
+    Date.parse(a.createdTime) - Date.parse(b.createdTime) || a.id.localeCompare(b.id)
+  );
+  console.log(`  • Drive index trả về ${result.length} video hợp lệ; không quét lại hàng trăm folder ở các lần chạy tiếp theo.`);
+  return result;
 }
 
 export async function downloadDriveVideo(fileId: string, fileName: string): Promise<string> {
