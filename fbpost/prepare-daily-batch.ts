@@ -1,5 +1,7 @@
+import "dotenv/config";
 import fs from "fs";
 import path from "path";
+import { createEtsyProductSelection } from "./etsy-campaign";
 
 type Group = {
   name: string;
@@ -48,6 +50,10 @@ type BatchPost = {
   captionIndex: number;
   caption: Caption;
   images: string[];
+  listingIds?: string[];
+  listingUrls?: string[];
+  sectionNames?: string[];
+  campaignMonth?: string;
 };
 
 type DailyBatch = {
@@ -287,42 +293,14 @@ async function main(): Promise<void> {
   );
 
   /*
-   * 1. CURRENT CAMPAIGN
+   * Campaign is now driven by the shared Etsy Campaign Calendar.
+   * Keep a stable campaign key so Facebook group progression is not reset monthly.
    */
-  const campaignName =
-    getCurrentCampaignName();
-
-  console.log(
-    `🎯 Campaign: ${campaignName}`
-  );
-
-  const campaign =
-    loadCampaign(campaignName);
-
-  console.log(
-    `📌 ${campaign.name}`
-  );
-
-  /*
-   * 2. IMAGE CONFIG
-   *
-   * imageCount = số ảnh cho MỖI bài.
-   */
-  const imagesPerPost =
-    campaign.imageCount ??
-    DEFAULT_IMAGES_PER_POST;
-
-  const randomImages =
-    campaign.randomImages ??
-    true;
-
-  console.log(
-    `🖼️ Ảnh / bài: ${imagesPerPost}`
-  );
-
-  console.log(
-    `🔀 Random: ${randomImages}`
-  );
+  const campaignName = "etsy-campaign-calendar";
+  const campaign = { name: "Etsy Campaign Calendar" };
+  const imagesPerPost = 8;
+  console.log(`🎯 Nguồn sản phẩm: Etsy / Campaign Calendar`);
+  console.log(`🖼️ Ảnh / bài: ${imagesPerPost} (4 listing × 2 ảnh)`);
 
   /*
    * 3. GROUPS
@@ -343,69 +321,6 @@ async function main(): Promise<void> {
   console.log(
     `👥 Tổng group: ${groups.length}`
   );
-
-  /*
-   * 4. CAPTIONS
-   */
-  const savedCaptions =
-    readJson<SavedCaptions>(
-      CAPTIONS_FILE
-    );
-
-  if (
-    savedCaptions.campaign !==
-    campaignName
-  ) {
-    throw new Error(
-      `Campaign hiện tại là "${campaignName}" nhưng captions.json đang thuộc campaign "${savedCaptions.campaign}". ` +
-      `Hãy chạy generate-captions.ts một lần cho campaign mới trước khi đăng.`
-    );
-  }
-
-  const captions =
-    savedCaptions.captions;
-
-  if (
-    !Array.isArray(captions) ||
-    captions.length < DAILY_LIMIT
-  ) {
-    throw new Error(
-      `Cần ít nhất ${DAILY_LIMIT} caption cho campaign "${campaignName}", hiện có ${captions?.length ?? 0}.`
-    );
-  }
-
-  console.log(
-    `✍️ Caption: ${captions.length}`
-  );
-
-  console.log(
-    `🕒 Caption generated: ${savedCaptions.generatedAt}`
-  );
-
-  /*
-   * 5. ALL IMAGES
-   */
-  console.log(
-    `🖼️ Folder ảnh:\n${campaign.imageFolder}`
-  );
-
-  const allImages =
-    getImages(
-      campaign.imageFolder
-    );
-
-  console.log(
-    `🖼️ Tổng ảnh trong folder: ${allImages.length}`
-  );
-
-  if (
-    allImages.length <
-    imagesPerPost
-  ) {
-    throw new Error(
-      `Không đủ ảnh: cần ${imagesPerPost}, có ${allImages.length}.`
-    );
-  }
 
   /*
    * 6. POSTING STATE
@@ -433,6 +348,17 @@ async function main(): Promise<void> {
       STATE_FILE,
       state
     );
+  }
+
+  // If today's batch is already prepared for the current group cursor, reuse it.
+  if (fs.existsSync(BATCH_FILE)) {
+    try {
+      const existing = readJson<DailyBatch>(BATCH_FILE);
+      if (existing.campaign === campaignName && existing.startGroupIndex === state.nextGroupIndex && existing.posts?.length) {
+        console.log(`\n♻️ Reuse batch Etsy đã chuẩn bị (${existing.posts.length} bài), không chọn listing/ảnh mới.`);
+        return;
+      }
+    } catch { /* prepare a fresh batch below */ }
   }
 
   /*
@@ -604,54 +530,28 @@ async function main(): Promise<void> {
   }
 
   /*
-   * 8. CHỌN 25 CAPTION
+   * 8. SELECT ETSY LISTINGS + DOWNLOAD 8 IMAGES PER POST
    */
-  const selectedCaptions =
-    shuffle(
-      captions
-    ).slice(
-      0,
-      selectedGroups.length
-    );
+  console.log("\n🛍️ Đang đọc Listing Management và Campaign Calendar...");
+  const { selections, month } = await createEtsyProductSelection(selectedGroups.length, imagesPerPost);
+  console.log(`📅 Campaign month: ${month}`);
+  console.log(`🛍️ Đã chọn ${selections.reduce((n, x) => n + x.products.length, 0)} listing Etsy.`);
 
-  /*
-   * 9. BUILD 25 POSTS
-   *
-   * MỖI POST tự lấy đúng 8 ảnh.
-   */
-  const posts: BatchPost[] =
-    selectedGroups.map(
-      (group, index) => {
-        const caption =
-          selectedCaptions[index];
-
-        const images =
-          selectImagesForPost(
-            allImages,
-            imagesPerPost,
-            randomImages
-          );
-
-        return {
-          index:
-            index + 1,
-
-          groupIndex:
-            selectedGroupIndices[index],
-
-          group,
-
-          captionIndex:
-            captions.indexOf(
-              caption
-            ),
-
-          caption,
-
-          images
-        };
-      }
-    );
+  const posts: BatchPost[] = selectedGroups.map((group, index) => {
+    const selection = selections[index];
+    return {
+      index: index + 1,
+      groupIndex: selectedGroupIndices[index],
+      group,
+      captionIndex: index,
+      caption: selection.caption,
+      images: selection.localImages,
+      listingIds: selection.products.map(p => p.listingId),
+      listingUrls: selection.products.map(p => p.url),
+      sectionNames: selection.sections,
+      campaignMonth: selection.month
+    } as BatchPost;
+  });
 
   /*
    * 10. SAVE DAILY BATCH
@@ -664,7 +564,7 @@ async function main(): Promise<void> {
       campaignName,
 
     campaignName:
-      campaign.name,
+      `${campaign.name} — ${month}`,
 
     imagesPerPost,
 
@@ -706,7 +606,7 @@ async function main(): Promise<void> {
   );
 
   console.log(
-    `🎯 Campaign: ${campaign.name}`
+    `🎯 Campaign: ${campaign.name} — ${month}`
   );
 
   console.log(
@@ -754,7 +654,7 @@ async function main(): Promise<void> {
     });
 
   console.log(
-    "\n✅ Mỗi bài đã được gán riêng 8 ảnh."
+    "\n✅ Mỗi bài có 4 listing Etsy và 8 ảnh (mỗi listing 2 ảnh trong 3 ảnh đầu)."
   );
 
   console.log(

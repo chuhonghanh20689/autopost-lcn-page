@@ -1,0 +1,33 @@
+{
+  "monthKey": "2026-12",
+  "month": "12",
+  "daysInMonth": 31,
+  "createdAt": "2026-12-24T11:29:16.624Z",
+  "sections": [
+    {
+      "section": "Luxe & Valentine",
+      "days": 7,
+      "start": 1,
+      "end": 7
+    },
+    {
+      "section": "Bridal",
+      "days": 14,
+      "start": 8,
+      "end": 21
+    },
+    {
+      "section": "Bridesmaid",
+      "days": 5,
+      "start": 22,
+      "end": 26
+    },
+    {
+      "section": "Everyday Elegance",
+      "days": 5,
+      "start": 27,
+      "end": 31
+    }
+  ],
+  "signature": "{\"monthKey\":\"2026-12\",\"sections\":[{\"section\":\"Luxe & Valentine\",\"count\":18},{\"section\":\"Bridal\",\"count\":34},{\"section\":\"Bridesmaid\",\"count\":11},{\"section\":\"Everyday Elegance\",\"count\":10}],\"schedule\":[{\"section\":\"Luxe & Valentine\",\"days\":7,\"start\":1,\"end\":7},{\"section\":\"Bridal\",\"days\":14,\"start\":8,\"end\":21},{\"section\":\"Bridesmaid\",\"days\":5,\"start\":22,\"end\":26},{\"section\":\"Everyday Elegance\",\"days\":5,\"start\":27,\"end\":31}]}"
+}

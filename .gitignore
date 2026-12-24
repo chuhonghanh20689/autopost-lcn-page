@@ -54,3 +54,9 @@ fbpost/data/daily-batch.json
 /tiktok-publisher/.browser-profile/
 /data/tiktok-tracker.json
 /data/tiktok-tracker.json.tmp
+
+# Etsy campaign private tokens and downloaded product images
+fbpost/data/etsy-oauth-token.json
+fbpost/data/etsy-campaign-tracker.json
+fbpost/data/etsy-campaign-pending.json
+fbpost/data/etsy-images/

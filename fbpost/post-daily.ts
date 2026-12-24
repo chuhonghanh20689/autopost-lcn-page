@@ -1,7 +1,9 @@
+import "dotenv/config";
 import { chromium, BrowserContext, Locator, Page } from "@playwright/test";
 import { spawnSync } from "child_process";
 import fs from "fs";
 import path from "path";
+import { commitEtsyProducts } from "./etsy-campaign";
 
 type Group = {
   name: string;
@@ -29,6 +31,10 @@ type BatchPost = {
   captionIndex: number;
   caption: Caption;
   images: string[];
+  listingIds?: string[];
+  listingUrls?: string[];
+  sectionNames?: string[];
+  campaignMonth?: string;
 };
 
 type DailyBatch = {
@@ -1292,6 +1298,12 @@ async function main(): Promise<void> {
         STATE_FILE,
         state
       );
+
+      // Only successful Facebook posts consume their Etsy listings in the calendar batch.
+      if (item.listingIds?.length && item.campaignMonth) {
+        commitEtsyProducts(item.listingIds.slice(0, 1), item.campaignMonth, item.sectionNames?.[0]);
+        console.log(`🧾 Đã ghi nhận listing đứng đầu của bài đăng cho tháng ${item.campaignMonth}.`);
+      }
 
       console.log(
         `📌 nextGroupIndex = ${state.nextGroupIndex}`
