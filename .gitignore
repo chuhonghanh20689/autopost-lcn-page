@@ -59,4 +59,9 @@ fbpost/data/daily-batch.json
 fbpost/data/etsy-oauth-token.json
 fbpost/data/etsy-campaign-tracker.json
 fbpost/data/etsy-campaign-pending.json
-fbpost/data/etsy-images/
+# Etsy local image library
+fbpost/data/etsy-library/
+
+# Local campaign tracking
+fbpost/data/etsy-monthly-plan.json
+fbpost/data/etsy-campaign-tracker.json
